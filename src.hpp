@@ -31,7 +31,7 @@ void Calculate(std::vector<Matrix *> keys, std::vector<Matrix *> values,
     }
     gpu_sim.ReleaseMatrix(values[i]);
 
-    // ===== Move V_all to HBM (not needed during K build and QK^T) =====
+    // ===== Move V_all to HBM (not needed during QK^T) =====
     gpu_sim.MoveMatrixToGpuHbm(V_all);
 
     // ===== Build K_all in SRAM from scratch each round =====
@@ -53,20 +53,24 @@ void Calculate(std::vector<Matrix *> keys, std::vector<Matrix *> values,
       K_all = K_new;
     }
 
-    // ===== Move Q to SRAM =====
-    gpu_sim.MoveMatrixToSharedMem(current_query);
-
-    // ===== Compute QK^T using outer products of columns =====
+    // ===== Compute QK^T using outer products =====
+    // Keep Q in HBM, extract columns in HBM, move to SRAM individually
+    // This reduces peak SRAM (Q not in SRAM)
     Matrix* QKt = nullptr;
 
     for (size_t l = 0; l < d; ++l) {
+      // Get Q column in HBM
       Matrix* Q_col = matrix_memory_allocator.Allocate("Q_col");
-      gpu_sim.GetColumn(current_query, l, Q_col, Position::kInSharedMemory);
+      gpu_sim.GetColumn(current_query, l, Q_col, Position::kInGpuHbm);
+      // Move Q_col to SRAM (IO)
+      gpu_sim.MoveMatrixToSharedMem(Q_col);
 
+      // Get K column in SRAM (calc - can proceed while Q_col is being moved)
       Matrix* K_col = matrix_memory_allocator.Allocate("K_col");
       gpu_sim.GetColumn(K_all, l, K_col, Position::kInSharedMemory);
       gpu_sim.Transpose(K_col, Position::kInSharedMemory);
 
+      // MatMul waits for Q_col to arrive in SRAM
       Matrix* outer = matrix_memory_allocator.Allocate("outer");
       gpu_sim.MatMul(Q_col, K_col, outer);
 
@@ -84,7 +88,7 @@ void Calculate(std::vector<Matrix *> keys, std::vector<Matrix *> values,
       }
     }
 
-    // Release Q and K_all
+    // Release Q (in HBM) and K_all
     gpu_sim.ReleaseMatrix(current_query);
     gpu_sim.ReleaseMatrix(K_all);
 
